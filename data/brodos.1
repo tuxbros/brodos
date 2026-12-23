@@ -1,0 +1,37 @@
+.TH BRODOS 1 "December 2026" "BroDOS 1.0.0" "User Commands"
+.SH NAME
+brodos - clean GTK4 and libadwaita DOSBox game launcher
+.SH SYNOPSIS
+.B brodos
+[IOPTIONSR]
+.SH DESCRIPTION
+.B BroDOS
+is a lightweight GTK4 and libadwaita frontend for DOSBox designed for Debian
+and Xfce. It scans a games directory (by default I~/DosboxR), automatically
+selects the primary executable for each game folder, and launches titles with
+per-game speed and display presets without modifying the user's personal DOSBox
+configuration.
+.SH OPTIONS
+.TP
+.B --version
+Display version information and exit.
+.TP
+.BI --games-dir " DIR"
+Override the DOS games folder for the current session.
+.TP
+.BI --theme " dark|winter"
+Override the color theme (BdarkR or BwinterR) for the current session.
+.TP
+.BI --lang " en|de"
+Override the interface language (BenR or BdeR) for the current session.
+.TP
+.BI --screenshot " PATH"
+Render the main window, save a PNG screenshot to IPATHR, and exit.
+.SH FILES
+.TP
+.I ~/.config/brodos/config.json
+Stores the configured games folder, theme, language, and per-game presets.
+.SH AUTHOR
+Written by Tux Bros.
+.SH LICENSE
+MIT License.

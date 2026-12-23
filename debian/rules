@@ -1,0 +1,12 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@
+
+override_dh_auto_install:
+	install -D -m 0755 src/brodos debian/brodos/usr/bin/brodos
+	install -D -m 0644 data/brodos.desktop debian/brodos/usr/share/applications/brodos.desktop
+	install -D -m 0644 data/brodos.svg debian/brodos/usr/share/icons/hicolor/scalable/apps/brodos.svg
+	install -D -m 0644 data/brodos-48.png debian/brodos/usr/share/icons/hicolor/48x48/apps/brodos.png
+	install -D -m 0644 data/brodos-128.png debian/brodos/usr/share/icons/hicolor/128x128/apps/brodos.png
+	install -D -m 0644 data/org.tuxbros.BroDOS.metainfo.xml debian/brodos/usr/share/metainfo/org.tuxbros.BroDOS.metainfo.xml

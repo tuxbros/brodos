@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=BroDOS
+GenericName=DOS Game Launcher
+Comment=Clean GTK4 + libadwaita launcher for DOSBox games
+Exec=brodos
+Icon=brodos
+Terminal=false
+Categories=Game;Emulator;
+Keywords=dos;dosbox;retro;games;launcher;
+StartupNotify=true
+StartupWMClass=org.tuxbros.brodos

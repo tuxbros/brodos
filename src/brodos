@@ -1,0 +1,1310 @@
+#!/usr/bin/env python3
+"""BroDOS — Clean, razor-lean GTK4 + libadwaita DOSBox game launcher."""
+
+from __future__ import annotations
+
+import argparse
+import dataclasses
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+APP_ID = "org.tuxbros.brodos"
+APP_NAME = "BroDOS"
+APP_VERSION = "1.0.0"
+
+DEFAULT_GAMES_DIR = Path.home() / "Dosbox"
+CONFIG_DIR = Path.home() / ".config" / "brodos"
+CONFIG_PATH = CONFIG_DIR / "config.json"
+
+EXECUTABLE_EXTS = (".exe", ".com", ".bat")
+
+SPEED_CYCLES: dict[str, str] = {
+    "classic": "fixed 3000",
+    "fast": "fixed 12000",
+    "max": "max",
+}
+SPEED_ORDER = ("classic", "fast", "max")
+DEFAULT_SPEED = "fast"
+
+THEMES = ("dark", "winter")
+LANGS = ("en", "de")
+
+HELPER_STEMS = {
+    "setup",
+    "install",
+    "config",
+    "configure",
+    "setsound",
+    "sound",
+    "sndsetup",
+    "readme",
+    "uninst",
+    "uninstall",
+    "dos4gw",
+    "cwsdpmi",
+    "dpmi",
+    "help",
+    "manual",
+    "register",
+    "order",
+    "catalog",
+    "hint",
+    "hints",
+    "editor",
+    "mapedit",
+    "update",
+    "patch",
+    "test",
+    "info",
+    "intro",
+    "modem",
+    "ipxsetup",
+    "sersetup",
+    "dm",
+}
+
+HELPER_PREFIXES = (
+    "setup",
+    "install",
+    "uninst",
+    "setsound",
+    "sndset",
+    "dos4g",
+    "cwsdp",
+    "config",
+)
+
+TRANSLATIONS: dict[str, dict[str, str]] = {
+    "en": {
+        "play": "Play",
+        "speed": "Speed",
+        "classic": "Classic",
+        "fast": "Fast",
+        "max": "Max",
+        "window": "Window",
+        "fullscreen": "Fullscreen",
+        "games_folder": "Games Folder",
+        "choose_folder": "Choose Games Folder",
+        "refresh": "Refresh",
+        "theme_to_winter": "Switch to Icy Winter",
+        "theme_to_dark": "Switch to Dark",
+        "no_games_title": "No DOS games found",
+        "no_games_body": "Drop unzipped game folders into {folder} and click Refresh.",
+        "games_count_zero": "0 games",
+        "games_count_one": "1 game",
+        "games_count_many": "{n} games",
+        "launching": "Launching {name}…",
+        "dosbox_missing": "DOSBox not found. Install dosbox or dosbox-staging.",
+        "launch_failed": "Could not launch {name}: {err}",
+        "executable": "Executable",
+        "folder_tooltip": "Change games folder",
+        "lang_tooltip": "Switch language (EN / DE)",
+        "lang_label": "EN",
+        "display": "Display",
+    },
+    "de": {
+        "play": "Spielen",
+        "speed": "Geschwindigkeit",
+        "classic": "Klassisch",
+        "fast": "Schnell",
+        "max": "Maximal",
+        "window": "Fenster",
+        "fullscreen": "Vollbild",
+        "games_folder": "Spieleordner",
+        "choose_folder": "Spieleordner wählen",
+        "refresh": "Aktualisieren",
+        "theme_to_winter": "Zu Icy Winter wechseln",
+        "theme_to_dark": "Zu Dunkel wechseln",
+        "no_games_title": "Keine DOS-Spiele gefunden",
+        "no_games_body": "Lege entpackte Spieleordner in {folder} ab und klicke auf Aktualisieren.",
+        "games_count_zero": "0 Spiele",
+        "games_count_one": "1 Spiel",
+        "games_count_many": "{n} Spiele",
+        "launching": "Starte {name}…",
+        "dosbox_missing": "DOSBox nicht gefunden. Bitte dosbox oder dosbox-staging installieren.",
+        "launch_failed": "{name} konnte nicht gestartet werden: {err}",
+        "executable": "Programm",
+        "folder_tooltip": "Spieleordner ändern",
+        "lang_tooltip": "Sprache wechseln (EN / DE)",
+        "lang_label": "DE",
+        "display": "Anzeige",
+    },
+}
+
+
+def tr(lang: str, key: str, **kwargs: Any) -> str:
+    """Look up a translated UI string with optional format arguments."""
+    table = TRANSLATIONS.get(lang, TRANSLATIONS["en"])
+    text = table.get(key, TRANSLATIONS["en"].get(key, key))
+    if kwargs:
+        return text.format(**kwargs)
+    return text
+
+
+def format_games_count(lang: str, count: int) -> str:
+    """Format the game count subtitle."""
+    if count == 0:
+        return tr(lang, "games_count_zero")
+    if count == 1:
+        return tr(lang, "games_count_one")
+    return tr(lang, "games_count_many", n=count)
+
+
+def shorten_path(path: Path) -> str:
+    """Display a compact folder path for the header bar."""
+    try:
+        home = Path.home()
+        rel = path.resolve().relative_to(home.resolve())
+        return f"~/{rel}" if str(rel) != "." else "~"
+    except Exception:
+        return path.name or str(path)
+
+
+@dataclasses.dataclass(frozen=True)
+class GameEntry:
+    """A discovered DOS game folder and its ranked launchable files."""
+
+    game_id: str
+    name: str
+    path: Path
+    executables: tuple[str, ...]
+    default_exe: str
+
+
+def _normalize_alnum(text: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def _is_helper_stem(stem: str) -> bool:
+    low = stem.lower()
+    if low in HELPER_STEMS:
+        return True
+    return any(low.startswith(pref) for pref in HELPER_PREFIXES)
+
+
+def rank_executables(folder_name: str, rel_paths: Sequence[str]) -> list[str]:
+    """Rank candidate DOS executables so the main game binary comes first."""
+    norm_folder = _normalize_alnum(folder_name)
+
+    def sort_key(rel: str) -> tuple[int, int, int, int, int, int, str]:
+        p = Path(rel)
+        stem = p.stem
+        norm_stem = _normalize_alnum(stem)
+        ext = p.suffix.lower()
+        depth = len(p.parts) - 1
+
+        is_helper = 1 if _is_helper_stem(stem) else 0
+
+        if norm_folder and norm_stem == norm_folder:
+            name_match = 0
+        elif norm_folder and norm_stem and (
+            norm_folder.startswith(norm_stem) or norm_stem.startswith(norm_folder)
+        ):
+            name_match = 1
+        elif norm_folder and norm_stem and (
+            norm_stem in norm_folder or norm_folder in norm_stem
+        ):
+            name_match = 2
+        else:
+            name_match = 3
+
+        ext_rank = EXECUTABLE_EXTS.index(ext) if ext in EXECUTABLE_EXTS else 9
+        return (is_helper, name_match, depth, ext_rank, len(stem), rel.lower().count("/"), rel.lower())
+
+    return sorted(rel_paths, key=sort_key)
+
+
+def find_executables(game_dir: Path) -> list[str]:
+    """Find .exe/.com/.bat files in game_dir (top-level and 1 subfolder deep)."""
+    found: list[str] = []
+    try:
+        entries = sorted(game_dir.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return []
+
+    for entry in entries:
+        if entry.name.startswith("."):
+            continue
+        if entry.is_file() and entry.suffix.lower() in EXECUTABLE_EXTS:
+            found.append(entry.name)
+        elif entry.is_dir():
+            try:
+                sub_entries = sorted(entry.iterdir(), key=lambda p: p.name.lower())
+            except OSError:
+                continue
+            for sub in sub_entries:
+                if sub.name.startswith("."):
+                    continue
+                if sub.is_file() and sub.suffix.lower() in EXECUTABLE_EXTS:
+                    found.append(f"{entry.name}/{sub.name}")
+
+    return rank_executables(game_dir.name, found)
+
+
+def clean_game_title(folder_name: str) -> str:
+    """Turn a folder name into a clean display title."""
+    title = folder_name.replace("_", " ").strip()
+    return title or folder_name
+
+
+def scan_games_dir(games_dir: Path) -> list[GameEntry]:
+    """Scan immediate subdirectories of games_dir for DOS games."""
+    if not games_dir.exists() or not games_dir.is_dir():
+        return []
+
+    games: list[GameEntry] = []
+    try:
+        subdirs = sorted(
+            (p for p in games_dir.iterdir() if p.is_dir() and not p.name.startswith(".")),
+            key=lambda p: p.name.lower(),
+        )
+    except OSError:
+        return []
+
+    for subdir in subdirs:
+        exes = find_executables(subdir)
+        if not exes:
+            continue
+        games.append(
+            GameEntry(
+                game_id=subdir.name,
+                name=clean_game_title(subdir.name),
+                path=subdir,
+                executables=tuple(exes),
+                default_exe=exes[0],
+            )
+        )
+    return games
+
+
+def default_config() -> dict[str, Any]:
+    return {
+        "games_dir": str(DEFAULT_GAMES_DIR),
+        "theme": "dark",
+        "lang": "en",
+        "games": {},
+    }
+
+
+def load_config(config_path: Path = CONFIG_PATH) -> dict[str, Any]:
+    """Load config from disk, returning safe defaults on missing or invalid JSON."""
+    cfg = default_config()
+    if not config_path.exists():
+        return cfg
+    try:
+        raw = json.loads(config_path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return cfg
+    except (OSError, json.JSONDecodeError):
+        return cfg
+
+    if isinstance(raw.get("games_dir"), str) and raw["games_dir"].strip():
+        cfg["games_dir"] = raw["games_dir"]
+    if raw.get("theme") in THEMES:
+        cfg["theme"] = raw["theme"]
+    if raw.get("lang") in LANGS:
+        cfg["lang"] = raw["lang"]
+    if isinstance(raw.get("games"), dict):
+        cleaned_games: dict[str, dict[str, Any]] = {}
+        for gid, gdata in raw["games"].items():
+            if not isinstance(gid, str) or not isinstance(gdata, dict):
+                continue
+            speed = gdata.get("speed", DEFAULT_SPEED)
+            if speed not in SPEED_CYCLES:
+                speed = DEFAULT_SPEED
+            fullscreen = bool(gdata.get("fullscreen", False))
+            exe = gdata.get("exe") if isinstance(gdata.get("exe"), str) else None
+            entry: dict[str, Any] = {"speed": speed, "fullscreen": fullscreen}
+            if exe:
+                entry["exe"] = exe
+            cleaned_games[gid] = entry
+        cfg["games"] = cleaned_games
+    return cfg
+
+
+def save_config(cfg: dict[str, Any], config_path: Path = CONFIG_PATH) -> None:
+    """Atomically save config to disk."""
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = config_path.with_suffix(".tmp")
+    tmp_path.write_text(json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    os.replace(tmp_path, config_path)
+
+
+def get_game_prefs(cfg: dict[str, Any], game: GameEntry) -> dict[str, Any]:
+    """Return validated per-game preferences with defaults."""
+    saved = cfg.get("games", {}).get(game.game_id, {})
+    speed = saved.get("speed", DEFAULT_SPEED)
+    if speed not in SPEED_CYCLES:
+        speed = DEFAULT_SPEED
+    fullscreen = bool(saved.get("fullscreen", False))
+    exe = saved.get("exe")
+    if not isinstance(exe, str) or exe not in game.executables:
+        exe = game.default_exe
+    return {"speed": speed, "fullscreen": fullscreen, "exe": exe}
+
+
+def set_game_prefs(
+    cfg: dict[str, Any],
+    game_id: str,
+    *,
+    speed: str | None = None,
+    fullscreen: bool | None = None,
+    exe: str | None = None,
+) -> dict[str, Any]:
+    """Update per-game preferences in-place and return the entry."""
+    games_map = cfg.setdefault("games", {})
+    entry = dict(games_map.get(game_id, {"speed": DEFAULT_SPEED, "fullscreen": False}))
+    if speed is not None and speed in SPEED_CYCLES:
+        entry["speed"] = speed
+    if fullscreen is not None:
+        entry["fullscreen"] = bool(fullscreen)
+    if exe is not None:
+        entry["exe"] = exe
+    games_map[game_id] = entry
+    return entry
+
+
+def find_dosbox_binary(which_fn: Callable[[str], str | None] = shutil.which) -> str | None:
+    """Find dosbox-staging or dosbox on PATH."""
+    for candidate in ("dosbox-staging", "dosbox"):
+        found = which_fn(candidate)
+        if found:
+            return found
+    return None
+
+
+def build_dosbox_conf(speed: str = DEFAULT_SPEED, fullscreen: bool = False) -> str:
+    """Build a minimal per-launch DOSBox override config."""
+    cycles = SPEED_CYCLES.get(speed, SPEED_CYCLES[DEFAULT_SPEED])
+    fs_str = "true" if fullscreen else "false"
+    lines = [
+        "[sdl]",
+        f"fullscreen={fs_str}",
+        "output=openglnb",
+        "windowresolution=1280x960",
+        "",
+        "[render]",
+        "aspect=true",
+        "",
+        "[cpu]",
+        f"cycles={cycles}",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def write_temp_conf(game_id: str, speed: str, fullscreen: bool, temp_dir: Path | None = None) -> Path:
+    """Write a temporary DOSBox override config file and return its path."""
+    safe_id = re.sub(r"[^A-Za-z0-9_.-]+", "_", game_id).strip("_") or "game"
+    base = temp_dir if temp_dir is not None else Path(tempfile.gettempdir())
+    base.mkdir(parents=True, exist_ok=True)
+    conf_path = base / f"brodos-{safe_id}.conf"
+    conf_path.write_text(build_dosbox_conf(speed=speed, fullscreen=fullscreen), encoding="utf-8")
+    try:
+        os.chmod(conf_path, 0o600)
+    except OSError:
+        pass
+    return conf_path
+
+
+def build_dosbox_command(
+    binary: str,
+    conf_path: Path,
+    game_dir: Path,
+    rel_exe: str,
+) -> list[str]:
+    """Build safe argv list for launching a game in DOSBox without shell execution."""
+    rel_path = Path(rel_exe)
+    mount_dir = str(game_dir.resolve()).replace('"', "")
+    cmd = [
+        binary,
+        "-conf",
+        str(conf_path),
+        "-c",
+        f'mount c "{mount_dir}"',
+        "-c",
+        "c:",
+    ]
+    if len(rel_path.parts) > 1:
+        subdir = chr(92).join(rel_path.parts[:-1]).replace('"', "")
+        cmd.extend(["-c", f'cd "{subdir}"'])
+    exe_name = rel_path.name.replace('"', "")
+    cmd.extend(["-c", exe_name, "-c", "exit"])
+    return cmd
+
+
+def launch_game(
+    game: GameEntry,
+    *,
+    speed: str = DEFAULT_SPEED,
+    fullscreen: bool = False,
+    exe: str | None = None,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    popen_fn: Callable[..., Any] = subprocess.Popen,
+    temp_dir: Path | None = None,
+) -> tuple[bool, str]:
+    """Launch a DOS game via DOSBox. Returns (ok, error_code_or_message)."""
+    binary = find_dosbox_binary(which_fn=which_fn)
+    if not binary:
+        return False, "missing"
+
+    chosen_exe = exe if exe in game.executables else game.default_exe
+    conf_path = write_temp_conf(game.game_id, speed, fullscreen, temp_dir=temp_dir)
+    cmd = build_dosbox_command(binary, conf_path, game.path, chosen_exe)
+    try:
+        popen_fn(
+            cmd,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+    except OSError as exc:
+        return False, str(exc)
+    return True, ""
+
+
+CUSTOM_CSS = """
+/* === Dark · teal & purple (default) === */
+window.brodos-dark {
+    background-color: #14161e;
+    color: #e2e8f0;
+}
+
+window.brodos-dark headerbar {
+    background-color: #1b1f2b;
+    color: #e2e8f0;
+    border-bottom: 1px solid rgba(71, 85, 105, 0.45);
+    box-shadow: none;
+    padding: 4px 8px;
+}
+
+window.brodos-dark .brodos-title {
+    font-size: 15px;
+    font-weight: 800;
+    color: #e2e8f0;
+}
+
+window.brodos-dark .brodos-subtitle {
+    font-size: 11px;
+    color: #94a3b8;
+}
+
+window.brodos-dark .brodos-pill-btn {
+    background-color: #22252c;
+    color: #e2e8f0;
+    border: 1px solid rgba(71, 85, 105, 0.6);
+    border-radius: 12px;
+    padding: 4px 11px;
+    min-height: 32px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+window.brodos-dark .brodos-pill-btn:hover {
+    background-color: #2a2f3d;
+    border-color: #7c5cff;
+}
+
+window.brodos-dark .brodos-lang-btn {
+    background-color: rgba(15, 118, 110, 0.25);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    border-radius: 12px;
+    padding: 4px 10px;
+    min-height: 32px;
+    min-width: 40px;
+    font-size: 12px;
+    font-weight: 800;
+}
+
+window.brodos-dark .brodos-lang-btn:hover {
+    background-color: rgba(15, 118, 110, 0.42);
+    border-color: #38bdf8;
+}
+
+window.brodos-dark .game-card {
+    background-color: #1b1f2b;
+    border: 1px solid rgba(71, 85, 105, 0.42);
+    border-radius: 18px;
+    padding: 16px 18px;
+}
+
+window.brodos-dark .game-card:hover {
+    border-color: rgba(124, 92, 255, 0.65);
+    background-color: #1e2331;
+}
+
+window.brodos-dark .game-title {
+    font-size: 17px;
+    font-weight: 800;
+    color: #e2e8f0;
+}
+
+window.brodos-dark .exe-badge {
+    background-color: rgba(56, 189, 248, 0.12);
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.3);
+    border-radius: 8px;
+    padding: 2px 8px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+window.brodos-dark .exe-dropdown button {
+    background-color: #22252c;
+    color: #38bdf8;
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    border-radius: 9px;
+    padding: 2px 8px;
+    min-height: 26px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+window.brodos-dark .preset-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #94a3b8;
+    letter-spacing: 0.3px;
+}
+
+window.brodos-dark .seg-group {
+    background-color: #14161e;
+    border: 1px solid rgba(71, 85, 105, 0.45);
+    border-radius: 12px;
+    padding: 3px;
+}
+
+window.brodos-dark .seg-btn {
+    background-color: transparent;
+    color: #94a3b8;
+    border: none;
+    border-radius: 9px;
+    padding: 5px 11px;
+    min-height: 30px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+window.brodos-dark .seg-btn:hover {
+    color: #e2e8f0;
+    background-color: rgba(255, 255, 255, 0.05);
+}
+
+window.brodos-dark .seg-btn.speed-active {
+    background-color: #0f766e;
+    color: #ffffff;
+    font-weight: 700;
+}
+
+window.brodos-dark .seg-btn.display-active {
+    background-color: #6d28d9;
+    color: #ffffff;
+    font-weight: 700;
+}
+
+window.brodos-dark .play-btn {
+    background-image: linear-gradient(135deg, #7c3aed, #6d28d9);
+    color: #ffffff;
+    border: 1px solid rgba(196, 181, 253, 0.35);
+    border-radius: 14px;
+    padding: 8px 20px;
+    min-height: 40px;
+    min-width: 108px;
+    font-size: 14px;
+    font-weight: 800;
+}
+
+window.brodos-dark .play-btn:hover {
+    background-image: linear-gradient(135deg, #8b5cf6, #7c3aed);
+}
+
+window.brodos-dark .empty-card {
+    background-color: #1b1f2b;
+    border: 1px solid rgba(71, 85, 105, 0.45);
+    border-radius: 18px;
+    padding: 36px 28px;
+}
+
+/* === Icy Winter · cool and bright === */
+window.brodos-winter {
+    background-color: #e8f1f8;
+    color: #0f1f3a;
+}
+
+window.brodos-winter headerbar {
+    background-color: #f6faff;
+    color: #0f1f3a;
+    border-bottom: 1px solid rgba(125, 211, 252, 0.65);
+    box-shadow: none;
+    padding: 4px 8px;
+}
+
+window.brodos-winter .brodos-title {
+    font-size: 15px;
+    font-weight: 800;
+    color: #0f1f3a;
+}
+
+window.brodos-winter .brodos-subtitle {
+    font-size: 11px;
+    color: #4a6a8c;
+}
+
+window.brodos-winter .brodos-pill-btn {
+    background-color: rgba(255, 255, 255, 0.9);
+    color: #0f1f3a;
+    border: 1px solid rgba(2, 132, 199, 0.3);
+    border-radius: 12px;
+    padding: 4px 11px;
+    min-height: 32px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+window.brodos-winter .brodos-pill-btn:hover {
+    background-color: #ffffff;
+    border-color: #0284c7;
+}
+
+window.brodos-winter .brodos-lang-btn {
+    background-color: rgba(2, 132, 199, 0.12);
+    color: #0369a1;
+    border: 1px solid rgba(2, 132, 199, 0.45);
+    border-radius: 12px;
+    padding: 4px 10px;
+    min-height: 32px;
+    min-width: 40px;
+    font-size: 12px;
+    font-weight: 800;
+}
+
+window.brodos-winter .brodos-lang-btn:hover {
+    background-color: rgba(2, 132, 199, 0.22);
+    border-color: #0284c7;
+}
+
+window.brodos-winter .game-card {
+    background-color: rgba(255, 255, 255, 0.88);
+    border: 1px solid rgba(125, 211, 252, 0.75);
+    border-radius: 18px;
+    padding: 16px 18px;
+    box-shadow: 0 2px 10px rgba(15, 31, 58, 0.05);
+}
+
+window.brodos-winter .game-card:hover {
+    background-color: #ffffff;
+    border-color: #0284c7;
+}
+
+window.brodos-winter .game-title {
+    font-size: 17px;
+    font-weight: 800;
+    color: #0f1f3a;
+}
+
+window.brodos-winter .exe-badge {
+    background-color: rgba(2, 132, 199, 0.1);
+    color: #0369a1;
+    border: 1px solid rgba(2, 132, 199, 0.3);
+    border-radius: 8px;
+    padding: 2px 8px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+window.brodos-winter .exe-dropdown button {
+    background-color: #f6faff;
+    color: #0369a1;
+    border: 1px solid rgba(2, 132, 199, 0.35);
+    border-radius: 9px;
+    padding: 2px 8px;
+    min-height: 26px;
+    font-family: monospace;
+    font-size: 11px;
+    font-weight: 700;
+}
+
+window.brodos-winter .preset-label {
+    font-size: 11px;
+    font-weight: 700;
+    color: #4a6a8c;
+    letter-spacing: 0.3px;
+}
+
+window.brodos-winter .seg-group {
+    background-color: #e8f1f8;
+    border: 1px solid rgba(125, 211, 252, 0.7);
+    border-radius: 12px;
+    padding: 3px;
+}
+
+window.brodos-winter .seg-btn {
+    background-color: transparent;
+    color: #4a6a8c;
+    border: none;
+    border-radius: 9px;
+    padding: 5px 11px;
+    min-height: 30px;
+    font-size: 12px;
+    font-weight: 600;
+    box-shadow: none;
+}
+
+window.brodos-winter .seg-btn:hover {
+    color: #0f1f3a;
+    background-color: rgba(255, 255, 255, 0.7);
+}
+
+window.brodos-winter .seg-btn.speed-active {
+    background-color: #0284c7;
+    color: #ffffff;
+    font-weight: 700;
+}
+
+window.brodos-winter .seg-btn.display-active {
+    background-color: #7c3aed;
+    color: #ffffff;
+    font-weight: 700;
+}
+
+window.brodos-winter .play-btn {
+    background-image: linear-gradient(135deg, #0ea5e9, #4f46e5);
+    color: #ffffff;
+    border: 1px solid rgba(255, 255, 255, 0.35);
+    border-radius: 14px;
+    padding: 8px 20px;
+    min-height: 40px;
+    min-width: 108px;
+    font-size: 14px;
+    font-weight: 800;
+}
+
+window.brodos-winter .play-btn:hover {
+    background-image: linear-gradient(135deg, #38bdf8, #6366f1);
+}
+
+window.brodos-winter .empty-card {
+    background-color: rgba(255, 255, 255, 0.9);
+    border: 1px solid rgba(125, 211, 252, 0.75);
+    border-radius: 18px;
+    padding: 36px 28px;
+}
+"""
+
+
+def create_app(
+    *,
+    theme_override: str | None = None,
+    lang_override: str | None = None,
+    games_dir_override: str | None = None,
+    screenshot_path: str | None = None,
+):
+    """Create and return the configured Adw.Application instance."""
+    import gi
+
+    gi.require_version("Gtk", "4.0")
+    gi.require_version("Adw", "1")
+    gi.require_version("Gsk", "4.0")
+    from gi.repository import Adw, Gdk, Gio, GLib, Gsk, Gtk, Pango
+
+    class BroDOSWindow(Adw.ApplicationWindow):
+        def __init__(
+            self,
+            app: Adw.Application,
+            cfg: dict[str, Any],
+            *,
+            ephemeral: bool = False,
+            shot_path: str | None = None,
+        ) -> None:
+            super().__init__(application=app, title=APP_NAME)
+            self.set_default_size(680, 560)
+            self.set_size_request(540, 380)
+            self.set_icon_name("brodos")
+
+            self.cfg = cfg
+            self.ephemeral = ephemeral
+            self.shot_path = shot_path
+            self.games: list[GameEntry] = []
+
+            self.toast_overlay = Adw.ToastOverlay()
+            self.set_content(self.toast_overlay)
+
+            self.toolbar_view = Adw.ToolbarView()
+            self.toast_overlay.set_child(self.toolbar_view)
+
+            # Header bar
+            self.header = Adw.HeaderBar()
+            self.toolbar_view.add_top_bar(self.header)
+
+            # Center title box
+            title_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+            title_box.set_valign(Gtk.Align.CENTER)
+            self.title_lbl = Gtk.Label(label=APP_NAME)
+            self.title_lbl.add_css_class("brodos-title")
+            self.subtitle_lbl = Gtk.Label(label="")
+            self.subtitle_lbl.add_css_class("brodos-subtitle")
+            title_box.append(self.title_lbl)
+            title_box.append(self.subtitle_lbl)
+            self.header.set_title_widget(title_box)
+
+            # Left: Folder picker button
+            self.folder_btn = Gtk.Button()
+            self.folder_btn.add_css_class("brodos-pill-btn")
+            folder_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+            folder_icon = Gtk.Label(label="▸")
+            self.folder_lbl = Gtk.Label(label="")
+            self.folder_lbl.set_ellipsize(Pango.EllipsizeMode.START)
+            self.folder_lbl.set_max_width_chars(18)
+            folder_box.append(folder_icon)
+            folder_box.append(self.folder_lbl)
+            self.folder_btn.set_child(folder_box)
+            self.folder_btn.connect("clicked", self._on_choose_folder)
+            self.header.pack_start(self.folder_btn)
+
+            # Right: Theme toggle, EN/DE toggle, Refresh
+            self.theme_btn = Gtk.Button()
+            self.theme_btn.add_css_class("brodos-pill-btn")
+            self.theme_btn.connect("clicked", self._on_toggle_theme)
+            self.header.pack_end(self.theme_btn)
+
+            self.lang_btn = Gtk.Button(label="EN")
+            self.lang_btn.add_css_class("brodos-lang-btn")
+            self.lang_btn.connect("clicked", self._on_toggle_lang)
+            self.header.pack_end(self.lang_btn)
+
+            self.refresh_btn = Gtk.Button.new_from_icon_name("view-refresh-symbolic")
+            self.refresh_btn.add_css_class("brodos-pill-btn")
+            self.refresh_btn.connect("clicked", lambda _b: self.refresh_games())
+            self.header.pack_end(self.refresh_btn)
+
+            # Scrollable body
+            self.scroller = Gtk.ScrolledWindow()
+            self.scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.scroller.set_vexpand(True)
+
+            self.clamp = Adw.Clamp()
+            self.clamp.set_maximum_size(640)
+            self.clamp.set_tightening_threshold(520)
+
+            self.content_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            self.content_box.set_margin_top(18)
+            self.content_box.set_margin_bottom(22)
+            self.content_box.set_margin_start(18)
+            self.content_box.set_margin_end(18)
+            self.clamp.set_child(self.content_box)
+            self.scroller.set_child(self.clamp)
+            self.toolbar_view.set_content(self.scroller)
+
+            self._apply_theme()
+            self._update_header_labels()
+            self.refresh_games()
+
+            if self.shot_path:
+                GLib.timeout_add(650, self._capture_screenshot_and_quit)
+
+        @property
+        def lang(self) -> str:
+            return self.cfg.get("lang", "en")
+
+        @property
+        def theme(self) -> str:
+            return self.cfg.get("theme", "dark")
+
+        @property
+        def games_dir(self) -> Path:
+            return Path(self.cfg.get("games_dir", str(DEFAULT_GAMES_DIR))).expanduser()
+
+        def _persist(self) -> None:
+            if not self.ephemeral:
+                try:
+                    save_config(self.cfg)
+                except OSError:
+                    pass
+
+        def _apply_theme(self) -> None:
+            style_mgr = Adw.StyleManager.get_default()
+            self.remove_css_class("brodos-dark")
+            self.remove_css_class("brodos-winter")
+            if self.theme == "winter":
+                style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_LIGHT)
+                self.add_css_class("brodos-winter")
+                self.theme_btn.set_label("☾")
+            else:
+                style_mgr.set_color_scheme(Adw.ColorScheme.FORCE_DARK)
+                self.add_css_class("brodos-dark")
+                self.theme_btn.set_label("❄")
+            self._update_theme_tooltip()
+
+        def _update_theme_tooltip(self) -> None:
+            key = "theme_to_dark" if self.theme == "winter" else "theme_to_winter"
+            self.theme_btn.set_tooltip_text(tr(self.lang, key))
+
+        def _update_header_labels(self) -> None:
+            self.folder_lbl.set_text(shorten_path(self.games_dir))
+            self.folder_btn.set_tooltip_text(tr(self.lang, "folder_tooltip"))
+            self.refresh_btn.set_tooltip_text(tr(self.lang, "refresh"))
+            self.lang_btn.set_label(tr(self.lang, "lang_label"))
+            self.lang_btn.set_tooltip_text(tr(self.lang, "lang_tooltip"))
+            self.subtitle_lbl.set_text(format_games_count(self.lang, len(self.games)))
+            self._update_theme_tooltip()
+
+        def _on_toggle_theme(self, _btn: Gtk.Button) -> None:
+            self.cfg["theme"] = "winter" if self.theme == "dark" else "dark"
+            self._persist()
+            self._apply_theme()
+
+        def _on_toggle_lang(self, _btn: Gtk.Button) -> None:
+            self.cfg["lang"] = "de" if self.lang == "en" else "en"
+            self._persist()
+            self._update_header_labels()
+            self._rebuild_cards()
+
+        def _on_choose_folder(self, _btn: Gtk.Button) -> None:
+            dialog = Gtk.FileDialog()
+            dialog.set_title(tr(self.lang, "choose_folder"))
+            if self.games_dir.exists():
+                dialog.set_initial_folder(Gio.File.new_for_path(str(self.games_dir)))
+
+            def on_done(dlg: Gtk.FileDialog, res: Gio.AsyncResult) -> None:
+                try:
+                    folder = dlg.select_folder_finish(res)
+                except GLib.Error:
+                    return
+                if folder is not None and folder.get_path():
+                    self.cfg["games_dir"] = folder.get_path()
+                    self._persist()
+                    self.refresh_games()
+
+            dialog.select_folder(self, None, on_done)
+
+        def refresh_games(self) -> None:
+            self.games = scan_games_dir(self.games_dir)
+            self._update_header_labels()
+            self._rebuild_cards()
+
+        def _clear_content(self) -> None:
+            child = self.content_box.get_first_child()
+            while child is not None:
+                nxt = child.get_next_sibling()
+                self.content_box.remove(child)
+                child = nxt
+
+        def _rebuild_cards(self) -> None:
+            self._clear_content()
+            if not self.games:
+                self._build_empty_state()
+                return
+            for game in self.games:
+                self.content_box.append(self._build_game_card(game))
+
+        def _build_empty_state(self) -> None:
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            card.add_css_class("empty-card")
+            card.set_halign(Gtk.Align.FILL)
+            card.set_valign(Gtk.Align.CENTER)
+            card.set_margin_top(40)
+
+            icon = Gtk.Image.new_from_icon_name("applications-games-symbolic")
+            icon.set_pixel_size(48)
+            icon.set_opacity(0.75)
+            card.append(icon)
+
+            title = Gtk.Label(label=tr(self.lang, "no_games_title"))
+            title.add_css_class("game-title")
+            card.append(title)
+
+            body = Gtk.Label(label=tr(self.lang, "no_games_body", folder=shorten_path(self.games_dir)))
+            body.add_css_class("preset-label")
+            body.set_wrap(True)
+            body.set_justify(Gtk.Justification.CENTER)
+            card.append(body)
+
+            btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            btn_row.set_halign(Gtk.Align.CENTER)
+            btn_row.set_margin_top(6)
+
+            choose_btn = Gtk.Button(label=tr(self.lang, "choose_folder"))
+            choose_btn.add_css_class("brodos-pill-btn")
+            choose_btn.connect("clicked", self._on_choose_folder)
+            btn_row.append(choose_btn)
+
+            refresh_btn = Gtk.Button(label=tr(self.lang, "refresh"))
+            refresh_btn.add_css_class("brodos-pill-btn")
+            refresh_btn.connect("clicked", lambda _b: self.refresh_games())
+            btn_row.append(refresh_btn)
+
+            card.append(btn_row)
+            self.content_box.append(card)
+
+        def _build_game_card(self, game: GameEntry) -> Gtk.Box:
+            prefs = get_game_prefs(self.cfg, game)
+
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            card.add_css_class("game-card")
+
+            # Top row: Title + EXE badge/picker on left, Play button on right
+            top_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            top_row.set_valign(Gtk.Align.CENTER)
+
+            left_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+            left_box.set_hexpand(True)
+            left_box.set_valign(Gtk.Align.CENTER)
+
+            name_lbl = Gtk.Label(label=game.name)
+            name_lbl.add_css_class("game-title")
+            name_lbl.set_xalign(0.0)
+            name_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+            left_box.append(name_lbl)
+
+            if len(game.executables) == 1:
+                exe_lbl = Gtk.Label(label=game.executables[0])
+                exe_lbl.add_css_class("exe-badge")
+                exe_lbl.set_valign(Gtk.Align.CENTER)
+                left_box.append(exe_lbl)
+            else:
+                dropdown = Gtk.DropDown.new_from_strings(list(game.executables))
+                dropdown.add_css_class("exe-dropdown")
+                dropdown.set_valign(Gtk.Align.CENTER)
+                dropdown.set_tooltip_text(tr(self.lang, "executable"))
+                try:
+                    idx = list(game.executables).index(prefs["exe"])
+                except ValueError:
+                    idx = 0
+                dropdown.set_selected(idx)
+
+                def on_exe_changed(dd: Gtk.DropDown, _pspec: Any, g: GameEntry = game) -> None:
+                    sel = dd.get_selected()
+                    if 0 <= sel < len(g.executables):
+                        set_game_prefs(self.cfg, g.game_id, exe=g.executables[sel])
+                        self._persist()
+
+                dropdown.connect("notify::selected", on_exe_changed)
+                left_box.append(dropdown)
+
+            top_row.append(left_box)
+
+            play_btn = Gtk.Button()
+            play_btn.add_css_class("play-btn")
+            play_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=7)
+            play_box.set_halign(Gtk.Align.CENTER)
+            play_icon = Gtk.Image.new_from_icon_name("media-playback-start-symbolic")
+            play_lbl = Gtk.Label(label=tr(self.lang, "play"))
+            play_box.append(play_icon)
+            play_box.append(play_lbl)
+            play_btn.set_child(play_box)
+            play_btn.connect("clicked", lambda _b, g=game: self._on_play(g))
+            top_row.append(play_btn)
+
+            card.append(top_row)
+
+            # Bottom row: Speed preset group + Display preset group
+            controls_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
+            controls_row.set_valign(Gtk.Align.CENTER)
+
+            # Speed group
+            speed_wrap = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            speed_wrap.set_valign(Gtk.Align.CENTER)
+            speed_lbl = Gtk.Label(label=tr(self.lang, "speed"))
+            speed_lbl.add_css_class("preset-label")
+            speed_wrap.append(speed_lbl)
+
+            speed_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            speed_seg.add_css_class("seg-group")
+            speed_buttons: dict[str, Gtk.Button] = {}
+
+            def select_speed(new_speed: str, g: GameEntry = game) -> None:
+                set_game_prefs(self.cfg, g.game_id, speed=new_speed)
+                self._persist()
+                for sp, b in speed_buttons.items():
+                    if sp == new_speed:
+                        b.add_css_class("speed-active")
+                    else:
+                        b.remove_css_class("speed-active")
+
+            for sp in SPEED_ORDER:
+                btn = Gtk.Button(label=tr(self.lang, sp))
+                btn.add_css_class("seg-btn")
+                if prefs["speed"] == sp:
+                    btn.add_css_class("speed-active")
+                btn.connect("clicked", lambda _b, s=sp: select_speed(s))
+                speed_buttons[sp] = btn
+                speed_seg.append(btn)
+
+            speed_wrap.append(speed_seg)
+            controls_row.append(speed_wrap)
+
+            # Spacer
+            spacer = Gtk.Box()
+            spacer.set_hexpand(True)
+            controls_row.append(spacer)
+
+            # Display group (Window / Fullscreen)
+            disp_seg = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=2)
+            disp_seg.add_css_class("seg-group")
+
+            win_btn = Gtk.Button(label=tr(self.lang, "window"))
+            win_btn.add_css_class("seg-btn")
+            fs_btn = Gtk.Button(label=tr(self.lang, "fullscreen"))
+            fs_btn.add_css_class("seg-btn")
+
+            if prefs["fullscreen"]:
+                fs_btn.add_css_class("display-active")
+            else:
+                win_btn.add_css_class("display-active")
+
+            def select_display(is_fs: bool, g: GameEntry = game) -> None:
+                set_game_prefs(self.cfg, g.game_id, fullscreen=is_fs)
+                self._persist()
+                if is_fs:
+                    fs_btn.add_css_class("display-active")
+                    win_btn.remove_css_class("display-active")
+                else:
+                    win_btn.add_css_class("display-active")
+                    fs_btn.remove_css_class("display-active")
+
+            win_btn.connect("clicked", lambda _b: select_display(False))
+            fs_btn.connect("clicked", lambda _b: select_display(True))
+            disp_seg.append(win_btn)
+            disp_seg.append(fs_btn)
+            controls_row.append(disp_seg)
+
+            card.append(controls_row)
+            return card
+
+        def _show_toast(self, message: str) -> None:
+            toast = Adw.Toast.new(message)
+            toast.set_timeout(3)
+            self.toast_overlay.add_toast(toast)
+
+        def _on_play(self, game: GameEntry) -> None:
+            prefs = get_game_prefs(self.cfg, game)
+            ok, err = launch_game(
+                game,
+                speed=prefs["speed"],
+                fullscreen=prefs["fullscreen"],
+                exe=prefs["exe"],
+            )
+            if ok:
+                self._show_toast(tr(self.lang, "launching", name=game.name))
+            elif err == "missing":
+                self._show_toast(tr(self.lang, "dosbox_missing"))
+            else:
+                self._show_toast(tr(self.lang, "launch_failed", name=game.name, err=err))
+
+        def _capture_screenshot_and_quit(self) -> bool:
+            try:
+                paintable = Gtk.WidgetPaintable.new(self)
+                width = max(1, self.get_width())
+                height = max(1, self.get_height())
+                snapshot = Gtk.Snapshot.new()
+                paintable.snapshot(snapshot, float(width), float(height))
+                node = snapshot.to_node()
+                if node is not None:
+                    renderer = Gsk.CairoRenderer.new()
+                    renderer.realize(None)
+                    texture = renderer.render_texture(node, None)
+                    texture.save_to_png(self.shot_path)
+                    renderer.unrealize()
+            except Exception as exc:
+                print(f"Screenshot failed: {exc}", file=sys.stderr)
+            self.close()
+            return False
+
+    app = Adw.Application(
+        application_id=APP_ID,
+        flags=Gio.ApplicationFlags.NON_UNIQUE,
+    )
+
+    def on_startup(_app: Adw.Application) -> None:
+        Gtk.Window.set_default_icon_name("brodos")
+        provider = Gtk.CssProvider()
+        provider.load_from_string(CUSTOM_CSS)
+        display = Gdk.Display.get_default()
+        if display is not None:
+            Gtk.StyleContext.add_provider_for_display(
+                display,
+                provider,
+                Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION,
+            )
+
+    def on_activate(application: Adw.Application) -> None:
+        cfg = load_config()
+        ephemeral = bool(screenshot_path or theme_override or lang_override or games_dir_override)
+        if theme_override in THEMES:
+            cfg["theme"] = theme_override
+        if lang_override in LANGS:
+            cfg["lang"] = lang_override
+        if games_dir_override:
+            cfg["games_dir"] = games_dir_override
+
+        win = BroDOSWindow(
+            application,
+            cfg,
+            ephemeral=ephemeral,
+            shot_path=screenshot_path,
+        )
+        win.present()
+
+    app.connect("startup", on_startup)
+    app.connect("activate", on_activate)
+    return app
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="brodos",
+        description="Clean GTK4 + libadwaita DOSBox game launcher.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version=f"{APP_NAME} {APP_VERSION}",
+    )
+    parser.add_argument(
+        "--games-dir",
+        metavar="DIR",
+        help="Override the DOS games folder for this session.",
+    )
+    parser.add_argument(
+        "--theme",
+        choices=THEMES,
+        help="Override theme (dark or winter) for this session.",
+    )
+    parser.add_argument(
+        "--lang",
+        choices=LANGS,
+        help="Override UI language (en or de) for this session.",
+    )
+    parser.add_argument(
+        "--screenshot",
+        metavar="PATH",
+        help="Render the window, save a PNG screenshot to PATH, and exit.",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    app = create_app(
+        theme_override=args.theme,
+        lang_override=args.lang,
+        games_dir_override=args.games_dir,
+        screenshot_path=args.screenshot,
+    )
+    return int(app.run([]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

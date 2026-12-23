@@ -1,0 +1,5 @@
+brodos (1.0.0) unstable; urgency=medium
+
+  * Initial release of BroDOS GTK4 + libadwaita DOSBox game launcher.
+
+ -- Tux Bros <tuxbros@users.noreply.github.com>  Wed, 23 Dec 2026 16:55:00 +0100

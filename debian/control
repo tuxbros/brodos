@@ -1,0 +1,22 @@
+Source: brodos
+Section: utils
+Priority: optional
+Maintainer: Tux Bros <tuxbros@users.noreply.github.com>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Homepage: https://github.com/tuxbros/brodos
+Vcs-Browser: https://github.com/tuxbros/brodos
+Vcs-Git: https://github.com/tuxbros/brodos.git
+Rules-Requires-Root: no
+
+Package: brodos
+Architecture: all
+Depends: ${misc:Depends}, python3, python3-gi, gir1.2-gtk-4.0, gir1.2-adw-1, dosbox | dosbox-staging
+Description: clean GTK4 and libadwaita DOSBox game launcher
+ BroDOS is a lightweight GTK4 + libadwaita frontend for DOSBox designed for
+ Debian and Xfce.
+ .
+ It scans a games folder (defaulting to ~/Dosbox), picks each game's primary
+ executable automatically while allowing per-game overrides, remembers Classic,
+ Fast, or Max CPU speed and Window or Fullscreen presets, and launches games
+ with sharp OpenGL nearest-neighbor scaling without altering ~/.dosbox/.

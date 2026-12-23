@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#222532"/>
+      <stop offset="1" stop-color="#14161e"/>
+    </linearGradient>
+    <linearGradient id="floppy" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#7c5cff"/>
+      <stop offset="1" stop-color="#5b21b6"/>
+    </linearGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#0f766e"/>
+    </linearGradient>
+  </defs>
+  <!-- Tux Bros rounded badge -->
+  <rect x="6" y="6" width="116" height="116" rx="28" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="111" height="111" rx="25.5" fill="none" stroke="#7c5cff" stroke-width="5" opacity="0.92"/>
+
+  <!-- Retro 3.5" floppy disk body -->
+  <path d="M32 28 H84 L96 40 V96 A4 4 0 0 1 92 100 H32 A4 4 0 0 1 28 96 V32 A4 4 0 0 1 32 28 Z" fill="url(#floppy)"/>
+
+  <!-- Metal shutter at top -->
+  <rect x="44" y="28" width="34" height="24" rx="3" fill="#e2e8f0"/>
+  <rect x="65" y="33" width="8" height="14" rx="2" fill="#1b1f2b"/>
+
+  <!-- Bottom label area with crisp play triangle & teal accent stripe -->
+  <rect x="37" y="60" width="54" height="34" rx="5" fill="#14161e"/>
+  <rect x="37" y="60" width="54" height="7" rx="3" fill="url(#teal)"/>
+
+  <!-- Crisp retro Play triangle -->
+  <polygon points="57,72 57,89 74,80.5" fill="#e2e8f0"/>
+</svg>

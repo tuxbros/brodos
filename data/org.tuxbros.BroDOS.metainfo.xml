@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>org.tuxbros.BroDOS</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>BroDOS</name>
+  <summary>Clean GTK4 and libadwaita DOSBox game launcher</summary>
+  <developer id="io.github.tuxbros">
+    <name>Tux Bros</name>
+  </developer>
+  <description>
+    <p>
+      BroDOS is a lightweight native GTK4 and libadwaita launcher for DOSBox games
+      on Debian and Xfce.
+    </p>
+    <ul>
+      <li>Automatically scans a games folder and ranks each folder's main executable</li>
+      <li>Per-game speed presets (Classic, Fast, Max) and Window or Fullscreen toggle</li>
+      <li>Per-game executable selector when a folder contains multiple binaries</li>
+      <li>Dark and Icy Winter themes plus an optional English and German toggle</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">brodos.desktop</launchable>
+  <url type="homepage">https://github.com/tuxbros/brodos</url>
+  <provides>
+    <binary>brodos</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="1.0.0" date="2026-12-23">
+      <description>
+        <p>Initial release of BroDOS.</p>
+      </description>
+    </release>
+  </releases>
+</component>
